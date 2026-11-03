@@ -1,0 +1,11 @@
+[project]
+name = "gamepad-editor"
+version = "0.1.0"
+description = "System-wide response curves for Xbox controllers on Linux, with a GTK4 editor"
+requires-python = ">=3.11"
+# Runtime dependencies come from the distribution (CachyOS / Arch packages):
+#   python-evdev, python-gobject, gtk4, libadwaita, python-cairo
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

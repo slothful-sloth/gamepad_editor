@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Gamepad Curves
+Comment=Edit the response curves of your gamepad sticks and triggers
+Exec=env PYTHONPATH=@PROJECT_DIR@ /usr/bin/python3 -m gamepad_editor editor
+Icon=input-gaming
+Terminal=false
+Categories=Settings;HardwareSettings;
+StartupWMClass=local.gamepadeditor.Curves

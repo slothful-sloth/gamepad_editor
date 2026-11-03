@@ -1,0 +1,13 @@
+[Unit]
+Description=Gamepad response-curve daemon
+Documentation=file://@PROJECT_DIR@/README.md
+
+[Service]
+Type=simple
+Environment=PYTHONPATH=@PROJECT_DIR@
+ExecStart=/usr/bin/python3 -m gamepad_editor daemon
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
