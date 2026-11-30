@@ -19,18 +19,18 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="gamepad_editor", description="Gamepad response-curve editor")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    d = sub.add_parser("daemon", help="grab the controller and apply response curves")
+    d = sub.add_parser("daemon", help="grab the chosen controllers and apply response curves")
     d.add_argument(
         "--device",
         action="append",
         default=[],
         metavar="PATH",
-        help="also take over this event device even if it is not detected as an Xbox pad (repeatable)",
+        help="also take over this event device even if it is not a chosen controller (repeatable)",
     )
     d.add_argument(
         "--no-autodetect",
         action="store_true",
-        help="only take over the devices given with --device",
+        help="ignore the chosen controllers; only take over the devices given with --device",
     )
     d.add_argument("-v", "--verbose", action="store_true", help="debug logging")
 

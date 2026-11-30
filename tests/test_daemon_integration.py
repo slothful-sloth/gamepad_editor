@@ -4,7 +4,9 @@ Roles, each in its own process where blocking matters:
   * fake   - this process: stands in for the physical controller.  A thread
              services rumble uploads to it, as a kernel driver would.
   * daemon - subprocess: ``python -m gamepad_editor daemon --device <fake>
-             --no-autodetect`` (never touches real controllers).
+             --no-autodetect`` (never touches real controllers).  The
+             selection test instead saves a devices.json that selects only
+             the fake pad's ID, which equally keeps real controllers out.
   * game   - subprocess for rumble: python-evdev's upload_effect() holds the
              GIL during its blocking ioctl, so it must not share a process
              with the fake driver thread.
@@ -29,7 +31,8 @@ from evdev import AbsInfo, InputDevice, UInput  # noqa: E402
 from evdev import ecodes as e  # noqa: E402
 
 from gamepad_editor import uinput_util  # noqa: E402
-from gamepad_editor.config import AxisProfile, Profile, save_profile  # noqa: E402
+from gamepad_editor.config import AxisProfile, Profile, save_default_devices, save_profile  # noqa: E402
+from gamepad_editor.devices import device_id  # noqa: E402
 
 pytestmark = pytest.mark.skipif(not os.access("/dev/uinput", os.W_OK), reason="/dev/uinput not writable")
 
@@ -263,3 +266,81 @@ def test_live_profile_over_socket(setup):
     f.close()
     sock.close()
     assert read_abs(virtual)[e.ABS_X] == pytest.approx(32767 * 0.5625, abs=40)
+
+
+def wait_for(predicate, timeout=5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def device_present(name: str) -> bool:
+    """Whether an input device of this name exists, checked through sysfs
+    (opening a virtual pad's node is what the daemon avoids, too)."""
+    return any(p.read_text().strip() == name for p in Path("/sys/class/input").glob("event*/device/name"))
+
+
+def next_state(f) -> dict:
+    """Skip telemetry and return the next "state" message."""
+    while True:
+        msg = json.loads(f.readline())
+        if msg["type"] == "state":
+            return msg
+
+
+def test_selection_saved_and_over_socket(tmp_path, monkeypatch):
+    """Without --no-autodetect the daemon takes over exactly the chosen IDs."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    env = dict(os.environ, XDG_RUNTIME_DIR=str(tmp_path), PYTHONPATH=str(ROOT))
+    fake_id = device_id(FAKE_VENDOR, FAKE_PRODUCT)
+    save_default_devices([{"id": fake_id, "name": FAKE_NAME}])
+    virtual_name = FAKE_NAME + " (curved)"
+
+    fake = make_fake_pad()
+    time.sleep(0.3)  # let udev apply permissions to the new node
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "gamepad_editor", "daemon", "-v"],
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    try:
+        assert wait_for(lambda: device_present(virtual_name)), "saved default was not taken over"
+
+        sock = socket.socket(socket.AF_UNIX)
+        assert wait_for(lambda: (tmp_path / "gamepad-editor.sock").exists())
+        sock.connect(str(tmp_path / "gamepad-editor.sock"))
+        sock.settimeout(3)
+        f = sock.makefile("rwb")
+        state = next_state(f)
+        assert state["selection"] == [fake_id]
+        assert [c["id"] for c in state["controllers"]] == [fake_id]
+
+        def select(ids):
+            f.write(json.dumps({"type": "select_devices", "devices": ids}).encode() + b"\n")
+            f.flush()
+
+        # Deselecting releases the pad and removes its virtual twin.
+        select([])
+        state = next_state(f)
+        while state["controllers"]:
+            state = next_state(f)
+        assert state["selection"] == []
+        assert wait_for(lambda: not device_present(virtual_name)), "virtual pad was not removed"
+
+        # Selecting it again takes it over again.
+        select([fake_id])
+        assert wait_for(lambda: device_present(virtual_name)), "pad was not taken over again"
+        state = next_state(f)
+        while not state["controllers"]:
+            state = next_state(f)
+        assert state["selection"] == [fake_id]
+        f.close()
+        sock.close()
+    finally:
+        proc.terminate()
+        out, _ = proc.communicate(timeout=5)
+        print(out)
+        fake.close()
+    assert proc.returncode == 0, out

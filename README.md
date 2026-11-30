@@ -1,6 +1,6 @@
 # Gamepad Curves
 
-System-wide response curves for Xbox controllers on Linux, with a GTK4 editor.
+System-wide response curves for game controllers on Linux, with a GTK4 editor.
 
 ```
 Physical pad ──evdev (grabbed)──▶ curve daemon ──uinput──▶ "<name> (curved)" pad ──▶ games
@@ -9,10 +9,10 @@ Physical pad ──evdev (grabbed)──▶ curve daemon ──uinput──▶ "
                                      └───── curve updates (Unix socket) ◀─┘
 ```
 
-The daemon grabs the controller exclusively, reshapes the sticks and triggers,
-and re-emits everything on a virtual controller with the same vendor/product
-IDs. To every game, emulator, Wine or Proton title, that virtual controller is
-just an Xbox pad. Buttons, the D-pad and rumble pass straight through.
+The daemon grabs the controllers you choose exclusively, reshapes the sticks
+and triggers, and re-emits everything on a virtual controller with the same
+vendor/product IDs. To every game, emulator, Wine or Proton title, that
+virtual controller is just the original pad. Buttons, the D-pad and rumble pass straight through.
 
 ## Requirements
 
@@ -94,14 +94,51 @@ systemctl --user enable --now gamepad-curve   # start now and at every login
 ```
 
 Then open **Gamepad Curves** from the app grid, or run
-`python3 -m gamepad_editor editor` from this directory.
+`python3 -m gamepad_editor editor` from this directory. On first start the
+editor asks which controllers to reshape (see
+[Choosing controllers](#choosing-controllers)); until you choose, the daemon
+leaves every controller alone.
+
+### Choosing controllers
+
+The **Choose Controllers** screen lists every connected gamepad, wired or
+Bluetooth, with its bus, ID and event node. Tick the controllers the daemon
+should take over and press **Use**; it releases the others at once.
+
+- **Set as default** also saves the choice to
+  `~/.config/gamepad-editor/devices.json`, so the daemon takes these
+  controllers over every time it starts. Without the tick, the choice lasts
+  until the daemon restarts (for example at the next login).
+- The screen opens by itself when the editor starts and no default
+  controller is connected. Open it at any time from the main menu (☰ →
+  **Choose Controllers…**), for example to add a second controller, or with
+  the **Choose…** button in the banner.
+- New controllers appear in the list within a second of being connected.
+  Default controllers that are switched off are listed as *Not connected*, so
+  you can untick them.
+
+Controllers are identified by USB vendor and product ID, plus the unique ID
+the driver reports, if any (usually the Bluetooth address). Two identical
+controllers without a unique ID, for example two wired Xbox pads, share one
+entry and are selected together.
+
+A gamepad is any input device with a south face button (A / ✕) and a left
+stick. The sticks and triggers are mapped as on an Xbox pad (see
+`detect_layout()` in `daemon.py`); DualShock 4, DualSense and most XInput
+pads use that layout. On a pad that maps its axes differently, a curve may
+end up on the wrong stick or trigger.
+
+**Upgrading from an earlier version:** earlier versions took over every
+Xbox pad automatically. Now no controller is taken over until you choose
+one, so open the editor once and save your pad as the default.
 
 ### Steam
 
 Turn off **Steam → Settings → Controller → Enable Steam Input for Xbox
 controllers**. Steam reads the controller's raw HID node directly, which
 bypasses the grab, so with Steam Input enabled, Steam games receive the
-uncurved input.
+uncurved input. For other controllers, turn off Steam Input for that kind of
+controller on the same settings page.
 
 ### If a game shows two controllers
 
@@ -178,9 +215,10 @@ python3 -m gamepad_editor editor
 journalctl --user -u gamepad-curve -f      # daemon log
 ```
 
-`--device` also takes over a pad that is not detected automatically. By
-default, the daemon takes over pads with Microsoft's vendor ID (045E) or
-"Xbox" in their name; `--no-autodetect` restricts it to the `--device` paths.
+The daemon takes over the controllers chosen in the editor. `--device` also
+takes over the given event node, whether it was chosen or not;
+`--no-autodetect` ignores the chosen controllers and takes over only the
+`--device` paths.
 
 ## Development tooling
 
@@ -235,9 +273,10 @@ see python-evdev and PyGObject, and the integration tests are skipped.
 
 What the tests need:
 
-- **`tests/test_curves.py`** (25 tests) needs only Python, so it runs anywhere,
-  including CI containers.
-- **`tests/test_daemon_integration.py`** (4 tests) creates a real virtual
+- **`tests/test_curves.py`** (25 tests) and **`tests/test_devices.py`**
+  (9 tests, against a fake sysfs tree) need only Python, so they run
+  anywhere, including CI containers.
+- **`tests/test_daemon_integration.py`** (5 tests) creates a real virtual
   device, so it needs:
   - write access to `/dev/uinput`;
   - read access to the new `/dev/input/event*` nodes.
@@ -254,7 +293,11 @@ installed daemon and never touch a real controller. They check:
 - button and hat pass-through;
 - the exclusive grab;
 - rumble relay;
-- live profile changes over the socket.
+- live profile changes over the socket;
+- taking over the saved default controller, and releasing and re-taking it
+  when the selection changes over the socket. This test runs the daemon
+  without `--no-autodetect`, but its saved selection contains only the fake
+  pad's ID, so real controllers are still left alone.
 
 A virtual pad named "Test Fake Curve Pad" briefly appears while they run.
 
@@ -266,13 +309,15 @@ A virtual pad named "Test Fake Curve Pad" briefly appears while they run.
 gamepad_editor/
   curves.py       pure maths: normalisation, deadzones, exponent and PCHIP curves, lookup tables
   config.py       Profile / AxisProfile data model, presets, file and socket paths, JSON load/save
+  devices.py      finds gamepads through sysfs without opening event nodes; stable controller IDs
   ipc.py          JSON-lines protocol between daemon and editor (message reference in the docstring)
   uinput_util.py  rumble ioctls and QuietUInput (python-evdev workarounds, see below)
-  daemon.py       asyncio daemon: hotplug, grab, reshape, rumble relay, IPC server
-  editor.py       GTK4 / libadwaita editor
+  daemon.py       asyncio daemon: controller selection, hotplug, grab, reshape, rumble relay, IPC server
+  editor.py       GTK4 / libadwaita editor and controller chooser
   __main__.py     command line
 tests/
   test_curves.py              maths, presets, config round trip (no hardware needed)
+  test_devices.py             gamepad enumeration on a fake sysfs tree, saved selection (no hardware needed)
   test_daemon_integration.py  end-to-end with a fake uinput pad (needs /dev/uinput access)
 contrib/          systemd user unit and desktop file templates (@PROJECT_DIR@ is filled in by install.sh)
 install.sh, uninstall.sh
@@ -280,7 +325,7 @@ install.sh, uninstall.sh
 
 Every module starts with a docstring that explains its role, and the
 non-obvious decisions are commented where they are made. Recommended reading
-order: `curves.py`, `config.py`, `ipc.py`, `daemon.py`, `editor.py`.
+order: `curves.py`, `config.py`, `devices.py`, `ipc.py`, `daemon.py`, `editor.py`.
 
 ### Design rules
 
@@ -303,7 +348,7 @@ order: `curves.py`, `config.py`, `ipc.py`, `daemon.py`, `editor.py`.
 | Change | Where |
 |---|---|
 | Add a preset | `PRESETS` in `config.py`. The editor and the preset test pick it up automatically. |
-| Support another controller automatically | `is_candidate()` in `daemon.py`. If its axes differ, also change `detect_layout()`. |
+| List another kind of controller in the chooser | `InputInfo.is_gamepad` in `devices.py`. If its axes differ, also change `detect_layout()` in `daemon.py`. |
 | New curve setting | Add a field to `AxisProfile` (with clamping in `validate()`), use it in `ResponseCurve`, and add a row in `AxisPage`. Old config files keep working because missing keys take the default. |
 | New message | Document it in `ipc.py`. Handle it in `Daemon.handle_message` and `EditorWindow._on_message`. |
 

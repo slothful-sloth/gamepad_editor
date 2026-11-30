@@ -19,13 +19,21 @@ Editor -> daemon
       unsaved, the daemon reloads the on-disk profile, so closing the editor
       without saving leaves the controller as it was.
     * ``true``: the file on disk matches; nothing is restored on disconnect.
+``{"type": "select_devices", "devices": [id, ...]}``
+    Take over exactly these controllers (IDs as built by
+    :func:`gamepad_editor.devices.device_id`) and release all others.  The
+    choice lasts until the daemon restarts or ``devices.json`` changes;
+    to make it the default, the editor also writes ``devices.json``.  An
+    empty list releases every controller.
 
 Daemon -> editor
 ----------------
-``{"type": "state", "profile": {...}, "controllers": [{"name": str, "path": str}]}``
-    Sent when a client connects, and whenever the active profile or the set
-    of grabbed controllers changes (except to the client whose
-    ``set_profile`` caused the change).
+``{"type": "state", "profile": {...}, "controllers": [{"name": str, "path": str, "id": str}], "selection": [id, ...]}``
+    Sent when a client connects, and whenever the active profile, the set
+    of grabbed controllers or the selection changes (a profile change is not
+    echoed to the client whose ``set_profile`` caused it).  ``selection``
+    is the list of controller IDs the daemon takes over when connected;
+    ``controllers`` are the ones it has grabbed now.
 ``{"type": "telemetry", "data": {group: {"in": ..., "out": ...}}}``
     At most 60 times per second while the stick or trigger moves.  For
     sticks, ``in``/``out`` are ``[x, y]`` in [-1, 1] (before and after the

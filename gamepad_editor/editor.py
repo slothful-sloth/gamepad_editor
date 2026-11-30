@@ -12,15 +12,27 @@ Widget tree
     EditorApp (Adw.Application)
     └─ EditorWindow (Adw.ApplicationWindow)
        └─ Adw.ToolbarView
-          ├─ Adw.HeaderBar: [Revert] [ViewSwitcher: one tab per axis group] [Save]
+          ├─ Adw.HeaderBar: [Revert] [ViewSwitcher: one tab per axis group] [Save] [Menu]
           └─ Adw.ToastOverlay
              └─ Gtk.Box (vertical)
-                ├─ Adw.Banner        "daemon not running" / "no controller"
+                ├─ Adw.Banner        "daemon not running" / "no controller" [Choose…]
                 ├─ Adw.ViewStack     one AxisPage per axis group
                 │  └─ AxisPage
                 │     ├─ CurveView   the plot with draggable handles
                 │     └─ side panel  live StickView/TriggerView + settings rows
                 └─ Gtk.Label         "Reshaping: <controller names>"
+
+    DeviceDialog (Adw.Dialog)  "Choose Controllers": opened from the menu, the
+                               banner, or at startup when no default
+                               controller is connected
+
+Controller selection
+--------------------
+The chooser lists the connected gamepads from sysfs (devices.py), so it
+works without the daemon.  "Use" sends ``select_devices`` to the daemon,
+which takes over exactly those controllers; with "Set as default" ticked the
+choice is also written to devices.json, which the daemon reads whenever it
+starts.
 
 Model and change flow
 ---------------------
@@ -54,16 +66,18 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, GLib, Gtk  # noqa: E402
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
-from . import ipc  # noqa: E402
+from . import devices, ipc  # noqa: E402
 from .config import (  # noqa: E402
     AXIS_GROUPS,
     GROUP_LABELS,
     PRESETS,
     AxisProfile,
     Profile,
+    load_default_devices,
     load_profile,
+    save_default_devices,
     save_profile,
     socket_path,
 )
@@ -76,6 +90,7 @@ HANDLE_RADIUS = 7  # px, drawn radius of a draggable handle
 HIT_RADIUS = 14  # px, how close the pointer must be to grab a handle
 RECONNECT_MS = 2000  # retry interval while the daemon is unreachable
 SEND_COALESCE_MS = 16  # at most one set_profile per frame while dragging
+DEVICE_REFRESH_MS = 1000  # how often the controller chooser looks for hotplugged pads
 
 
 # --------------------------------------------------------------------------
@@ -845,6 +860,173 @@ class AxisPage(Gtk.Box):
 
 
 # --------------------------------------------------------------------------
+# Controller chooser
+# --------------------------------------------------------------------------
+class DeviceDialog(Adw.Dialog):
+    """Choose the controllers the daemon takes over.
+
+    One row per controller ID (see devices.py), each with a check box:
+    connected gamepads first, then saved defaults and selected controllers
+    that are not connected (so they can be unticked).  The list is re-read
+    from sysfs every DEVICE_REFRESH_MS and rebuilt only when it changed, so
+    hotplugged controllers appear without losing the ticks, which are kept
+    by ID in ``checked``.
+
+    ``reason`` selects the explanation at the top: "no-default" and
+    "default-missing" for the automatic prompt at startup, None when opened
+    by the user.
+    """
+
+    DESCRIPTIONS = {
+        None: "Choose the controllers whose sticks and triggers are reshaped.",
+        "no-default": "No default controller is saved yet. Choose the controllers whose sticks and "
+        "triggers are reshaped, and tick “Set as default” to use them automatically.",
+        "default-missing": "None of the default controllers is connected. Connect one, or choose others.",
+    }
+
+    def __init__(self, window: "EditorWindow", reason: str | None = None) -> None:
+        super().__init__(title="Choose Controllers", content_width=520)
+        self.window = window
+        self.defaults = load_default_devices()
+        self.names: dict[str, str] = {d["id"]: d["name"] for d in self.defaults}
+        self.rows: list[Gtk.Widget] = []
+        self.signature: tuple | None = None  # what the rows currently show
+        self.closed = False
+
+        cancel = Gtk.Button(label="Cancel")
+        cancel.connect("clicked", lambda *_: self.close())
+        self.use_btn = Gtk.Button(label="Use", css_classes=["suggested-action"])
+        self.use_btn.connect("clicked", lambda *_: self._on_use())
+        header = Adw.HeaderBar(show_start_title_buttons=False, show_end_title_buttons=False)
+        header.pack_start(cancel)
+        header.pack_end(self.use_btn)
+
+        group = Adw.PreferencesGroup(title="Game controllers", description=self.DESCRIPTIONS[reason])
+        self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, css_classes=["boxed-list"])
+        group.add(self.list)
+
+        self.default_check = Gtk.CheckButton(valign=Gtk.Align.CENTER)
+        default_row = Adw.ActionRow(
+            title="Set as default",
+            subtitle="Use these controllers automatically whenever the curve daemon starts",
+        )
+        default_row.add_prefix(self.default_check)
+        default_row.set_activatable_widget(self.default_check)
+        default_group = Adw.PreferencesGroup()
+        default_group.add(default_row)
+
+        page = Adw.PreferencesPage()
+        page.add(group)
+        page.add(default_group)
+        toolbar = Adw.ToolbarView()
+        toolbar.add_top_bar(header)
+        toolbar.set_content(page)
+        self.set_child(toolbar)
+
+        self.checked = self._initial_selection()
+        self._refresh()
+        self.timer = GLib.timeout_add(DEVICE_REFRESH_MS, self._refresh)
+        self.connect("closed", self._on_closed)
+
+    def _initial_selection(self) -> set[str]:
+        """Ticks to start with: what the daemon uses now, else the saved
+        defaults, else the only connected controller if there is just one."""
+        if self.window.link.connected and self.window.selection:
+            return set(self.window.selection)
+        if self.defaults:
+            return {d["id"] for d in self.defaults}
+        ids = {p.id for p in devices.list_gamepads()}
+        return ids if len(ids) == 1 else set()
+
+    def _refresh(self) -> bool:
+        """Timer callback: re-read the controllers and update the rows."""
+        if self.closed:
+            return False
+        connected: dict[str, list[devices.InputInfo]] = {}
+        for pad in devices.list_gamepads():
+            connected.setdefault(pad.id, []).append(pad)
+            self.names[pad.id] = pad.name
+        ids = list(connected)
+        ids += [d["id"] for d in self.defaults if d["id"] not in connected]
+        ids += sorted(i for i in self.checked if i not in ids)
+        in_use = {c.get("id") for c in self.window.controllers}
+        signature = tuple(
+            (i, self.names.get(i, i), tuple(p.path for p in connected.get(i, ())), i in in_use) for i in ids
+        )
+        if signature != self.signature:
+            self.signature = signature
+            self._rebuild(ids, connected, in_use)
+        self.use_btn.set_sensitive(bool(self.checked))
+        return True
+
+    def _rebuild(self, ids: list[str], connected: dict, in_use: set) -> None:
+        for row in self.rows:
+            self.list.remove(row)
+        self.rows = []
+        if not ids:
+            row = Adw.ActionRow(
+                title="No game controllers found",
+                subtitle="Connect a controller by USB or Bluetooth. It appears here automatically.",
+            )
+            self.list.append(row)
+            self.rows.append(row)
+            return
+        default_ids = {d["id"] for d in self.defaults}
+        for dev_id in ids:
+            pads = connected.get(dev_id, [])
+            if pads:
+                parts = [pads[0].bus_label, dev_id, ", ".join(p.path.rsplit("/", 1)[-1] for p in pads)]
+            else:
+                parts = ["Not connected", dev_id]
+            if dev_id in in_use:
+                parts.append("in use")
+            if dev_id in default_ids:
+                parts.append("default")
+            # Device names come from hardware and may contain "&" or "<".
+            row = Adw.ActionRow(title=self.names.get(dev_id, dev_id), subtitle=" · ".join(parts), use_markup=False)
+            check = Gtk.CheckButton(active=dev_id in self.checked, valign=Gtk.Align.CENTER)
+            check.connect("toggled", self._on_toggled, dev_id)
+            row.add_prefix(check)
+            row.set_activatable_widget(check)
+            self.list.append(row)
+            self.rows.append(row)
+
+    def _on_toggled(self, check: Gtk.CheckButton, dev_id: str) -> None:
+        if check.get_active():
+            self.checked.add(dev_id)
+        else:
+            self.checked.discard(dev_id)
+        self.use_btn.set_sensitive(bool(self.checked))
+
+    def _on_use(self) -> None:
+        """Apply the choice through the daemon and, if asked, save it as default."""
+        ids = sorted(self.checked)
+        win = self.window
+        as_default = self.default_check.get_active()
+        if as_default:
+            try:
+                save_default_devices([{"id": i, "name": self.names.get(i, i)} for i in ids])
+            except OSError as exc:
+                win.toast(f"Could not save the default: {exc.strerror}")
+                return
+        names = ", ".join(self.names.get(i, i) for i in ids)
+        if win.link.connected:
+            win.link.send({"type": "select_devices", "devices": ids})
+            text = f"Reshaping {names}" + (" (saved as default)" if as_default else "")
+        elif as_default:
+            text = "Saved as default. The curve daemon uses it when it starts."
+        else:
+            text = "The curve daemon is not running, so the choice was not applied."
+        self.close()
+        win.toast(text)
+
+    def _on_closed(self, *_args) -> None:
+        self.closed = True
+        GLib.source_remove(self.timer)
+        self.window.device_dialog = None
+
+
+# --------------------------------------------------------------------------
 # Main window
 # --------------------------------------------------------------------------
 class EditorWindow(Adw.ApplicationWindow):
@@ -858,6 +1040,11 @@ class EditorWindow(Adw.ApplicationWindow):
         ``profile.to_dict()`` as last loaded or saved; ``dirty`` compares to it.
     controllers
         Controller list from the daemon's last "state" message.
+    selection
+        Controller IDs the daemon takes over, from the same message; None
+        while not connected.
+    device_dialog
+        The open DeviceDialog, if any.
     send_pending
         True while a coalesced set_profile send is scheduled.
     close_confirmed
@@ -871,6 +1058,8 @@ class EditorWindow(Adw.ApplicationWindow):
         self.profile = load_profile()
         self.saved = self.profile.to_dict()
         self.controllers: list[dict] = []
+        self.selection: list[str] | None = None
+        self.device_dialog: DeviceDialog | None = None
         self.send_pending = False
         self.close_confirmed = False
         # Created before the pages (they may call profile_changed, which
@@ -889,9 +1078,18 @@ class EditorWindow(Adw.ApplicationWindow):
         self.save_btn = Gtk.Button(label="Save", tooltip_text="Save (Ctrl+S)")
         self.save_btn.add_css_class("suggested-action")
         self.save_btn.connect("clicked", lambda *_: self.save())
+        menu = Gio.Menu()
+        menu.append("Choose Controllers…", "win.select-devices")
+        menu_btn = Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu, tooltip_text="Main menu")
+        menu_btn.set_primary(True)  # F10 opens it
+        header.pack_end(menu_btn)  # pack_end fills from the right: the menu is outermost
         header.pack_end(self.save_btn)
+        action = Gio.SimpleAction.new("select-devices", None)
+        action.connect("activate", lambda *_: self.show_device_dialog())
+        self.add_action(action)
 
         self.banner = Adw.Banner()
+        self.banner.connect("button-clicked", lambda *_: self.show_device_dialog())
         self.status = Gtk.Label(xalign=0, css_classes=["dim-label", "caption"])
         self.status.set_margin_start(18)
         self.status.set_margin_bottom(8)
@@ -931,6 +1129,8 @@ class EditorWindow(Adw.ApplicationWindow):
 
         self._update_status()
         self.link.start()
+        # After the window is shown: the dialog needs a mapped parent.
+        GLib.idle_add(self._check_default_devices)
 
     # ---------------------------------------------------------------- state
     @property
@@ -939,7 +1139,23 @@ class EditorWindow(Adw.ApplicationWindow):
         return self.profile.to_dict() != self.saved
 
     def toast(self, text: str) -> None:
-        self.toasts.add_toast(Adw.Toast(title=text, timeout=2))
+        # Toast titles are Pango markup; controller names may contain "&".
+        self.toasts.add_toast(Adw.Toast(title=GLib.markup_escape_text(text), timeout=3))
+
+    def show_device_dialog(self, reason: str | None = None) -> None:
+        """Open the controller chooser (only one at a time)."""
+        if self.device_dialog is None:
+            self.device_dialog = DeviceDialog(self, reason)
+            self.device_dialog.present(self)
+
+    def _check_default_devices(self) -> bool:
+        """At startup: open the chooser if no default controller is connected."""
+        defaults = {d["id"] for d in load_default_devices()}
+        if not defaults:
+            self.show_device_dialog("no-default")
+        elif not defaults & {p.id for p in devices.list_gamepads()}:
+            self.show_device_dialog("default-missing")
+        return False  # run once
 
     def _update_status(self) -> None:
         """Refresh everything that depends on dirty/connection state:
@@ -953,10 +1169,16 @@ class EditorWindow(Adw.ApplicationWindow):
                 "The curve daemon is not running: changes are saved but not previewed. "
                 "Start it with “systemctl --user start gamepad-curve”."
             )
+            self.banner.set_button_label(None)
             self.banner.set_revealed(True)
             self.status.set_text("")
         elif not self.controllers:
-            self.banner.set_title("No Xbox controller detected. Connect one to preview the curves live.")
+            if self.selection:
+                text = "No chosen controller is connected. Connect one to preview the curves live."
+            else:
+                text = "No controller is chosen. Choose the controllers to reshape."
+            self.banner.set_title(text)
+            self.banner.set_button_label("Choose…")
             self.banner.set_revealed(True)
             self.status.set_text("")
         else:
@@ -1010,6 +1232,7 @@ class EditorWindow(Adw.ApplicationWindow):
     def _on_connection(self, connected: bool) -> None:
         if not connected:
             self.controllers = []
+            self.selection = None
             for page in self.pages.values():
                 page.set_telemetry(None)
         self._update_status()
@@ -1025,6 +1248,8 @@ class EditorWindow(Adw.ApplicationWindow):
         kind = msg.get("type")
         if kind == "state":
             self.controllers = msg.get("controllers", [])
+            selection = msg.get("selection")
+            self.selection = selection if isinstance(selection, list) else None
             if self.dirty:
                 # Keep previewing our unsaved edits.
                 self.profile_changed()

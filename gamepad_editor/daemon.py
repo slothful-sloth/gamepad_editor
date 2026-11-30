@@ -10,6 +10,11 @@ Data flow
                                             |
     editor <==== JSON lines over a Unix socket (see ipc.py) ====> Daemon
 
+* **Selection.**  Only the controllers the user chose are taken over: the
+  IDs saved as default in ``devices.json`` (see config.py), or the IDs an
+  editor sent with ``select_devices`` since then.  Candidates are found
+  through sysfs (devices.py), so no event node is opened unless it is
+  taken over.
 * **Grab.**  ``EVIOCGRAB`` makes this process the only reader of the
   physical pad's event node, so games (and /dev/input/jsN) stop seeing raw
   input.  It does not hide the pad's hidraw node; Steam Input and SDL's
@@ -30,7 +35,7 @@ Concurrency model
 Everything runs on one asyncio event loop in one thread; there are no locks.
 Device file descriptors are watched with ``loop.add_reader`` and handled
 synchronously.  Two background tasks run periodically: :meth:`Daemon.scan_loop`
-(hotplug and config reload, every SCAN_INTERVAL_S) and
+(hotplug, controller selection and config reload, every SCAN_INTERVAL_S) and
 :meth:`Daemon.telemetry_loop` (editor updates, every TELEMETRY_INTERVAL_S).
 
 Rule for maintainers: **never block in a callback.**  Rumble uploads by a
@@ -54,8 +59,16 @@ import evdev
 from evdev import InputDevice
 from evdev import ecodes as e
 
-from . import ipc, uinput_util
-from .config import AXIS_GROUPS, Profile, config_path, load_profile, socket_path
+from . import devices, ipc, uinput_util
+from .config import (
+    AXIS_GROUPS,
+    Profile,
+    config_path,
+    devices_path,
+    load_default_devices,
+    load_profile,
+    socket_path,
+)
 from .curves import (
     AxisRange,
     ResponseCurve,
@@ -68,12 +81,9 @@ from .uinput_util import QuietUInput
 
 log = logging.getLogger("gamepad-editor")
 
-#: USB vendor ID of Microsoft.  Many third-party "Xbox-compatible" pads in
-#: XInput mode report it too, which is why they are picked up automatically.
-MICROSOFT_VENDOR = 0x045E
 #: Markers that identify our own virtual pads (see module docstring).
-VIRTUAL_PHYS_PREFIX = "gamepad-editor/"
-VIRTUAL_NAME_SUFFIX = " (curved)"
+VIRTUAL_PHYS_PREFIX = devices.VIRTUAL_PHYS_PREFIX
+VIRTUAL_NAME_SUFFIX = devices.VIRTUAL_NAME_SUFFIX
 #: Kernel limit for uinput device names (UINPUT_MAX_NAME_SIZE).
 UINPUT_MAX_NAME = 80
 #: How often to look for new controllers and for a changed config file.
@@ -109,7 +119,9 @@ def detect_layout(abs_codes: set[int]) -> list[AxisGroup]:
     * hid-microsoft / hid-generic (Bluetooth without xpadneo):
       left stick X/Y, right stick Z/RZ, triggers BRAKE/GAS.
 
-    The presence of RX/RY decides which applies.  Axes that are absent
+    Most other pads (DualShock 4 and DualSense with hid-playstation, many
+    XInput clones) use the first layout.  The presence of RX/RY decides
+    which applies.  Axes that are absent
     produce no group, and any axis not listed here (such as the D-pad's
     HAT0X/HAT0Y) is passed through untouched.
     """
@@ -139,36 +151,19 @@ def axis_name(code: int) -> str:
 def sysfs_phys(event_path: str) -> str:
     """Read a device's ``phys`` string from sysfs without opening the event node.
 
-    Used to recognise our own virtual pads before opening them: even a plain
-    open() of a virtual pad's node blocks while a game is uploading a rumble
-    effect to it (see uinput_util.py, problem 2).  Returns "" if unknown.
+    Our own virtual pads must be recognised before opening them: even a
+    plain open() of a virtual pad's node blocks while a game is uploading a
+    rumble effect to it (see uinput_util.py, problem 2).  :meth:`Daemon.scan`
+    uses :func:`devices.read_info` for that; this helper remains for tests
+    and debugging.  Returns "" if unknown.
     """
-    try:
-        return Path(f"/sys/class/input/{os.path.basename(event_path)}/device/phys").read_text().strip()
-    except OSError:
-        return ""
+    info = devices.read_info(event_path)
+    return info.phys if info else ""
 
 
 def is_virtual(dev: InputDevice) -> bool:
     """True if ``dev`` is a virtual pad created by this program (any instance)."""
     return (dev.phys or "").startswith(VIRTUAL_PHYS_PREFIX) or dev.name.endswith(VIRTUAL_NAME_SUFFIX)
-
-
-def is_candidate(dev: InputDevice) -> bool:
-    """True for an Xbox-style gamepad that should be taken over automatically.
-
-    Requirements: a south face button (A), a left stick, and either
-    Microsoft's vendor ID or "xbox" in the device name.  Other pads can be
-    added explicitly with ``--device``.
-    """
-    if is_virtual(dev):
-        return False
-    caps = dev.capabilities(absinfo=False)
-    keys = set(caps.get(e.EV_KEY, ()))
-    abs_codes = set(caps.get(e.EV_ABS, ()))
-    if e.BTN_SOUTH not in keys or not {e.ABS_X, e.ABS_Y} <= abs_codes:
-        return False
-    return dev.info.vendor == MICROSOFT_VENDOR or "xbox" in dev.name.lower()
 
 
 # --------------------------------------------------------------------------
@@ -207,6 +202,7 @@ class Controller:
         self.daemon = daemon
         self.path = dev.path
         self.name = dev.name
+        self.id = devices.device_id(dev.info.vendor, dev.info.product, dev.uniq or "")
         self.ui: QuietUInput | None = None
         self.loop = asyncio.get_running_loop()
 
@@ -564,25 +560,31 @@ class Daemon:
     """Top-level state: active profile, grabbed controllers, connected editors.
 
     forced_paths
-        Event node paths given with ``--device``; taken over even if they do
-        not look like Xbox pads.
+        Event node paths given with ``--device``; taken over even if they are
+        not selected or do not look like gamepads.
     autodetect
-        Whether to take over pads that :func:`is_candidate` accepts.  The
-        integration tests disable it so they never touch real hardware.
+        Whether to take over the selected controllers at all.  Without it
+        only ``forced_paths`` are used; the integration tests rely on that
+        so they never touch real hardware.
 
     Key attributes:
 
     controllers
         Physical event node path -> Controller, for every grabbed pad.
+    selection
+        IDs (devices.device_id) of the controllers to take over.  Loaded from
+        devices.json; replaced by an editor's ``select_devices`` message
+        until the file changes again or the daemon restarts.
     ignored
         Event node paths already examined and rejected, so the periodic scan
-        does not reopen them every second.  Paths are forgotten when they
-        disappear, because the kernel reuses node numbers.
+        does not re-examine them every second.  Paths are forgotten when they
+        disappear, because the kernel reuses node numbers, and all of them
+        when the selection changes.
     curves
         Axis group name -> ResponseCurve built from the active profile.
-    config_mtime
-        Modification time of the config file when it was last read; a
-        change triggers a reload.
+    config_mtime, devices_mtime
+        Modification times of config.json and devices.json when they were
+        last read; a change triggers a reload.
     """
 
     def __init__(self, forced_paths: list[str], autodetect: bool = True) -> None:
@@ -590,10 +592,12 @@ class Daemon:
         self.autodetect = autodetect
         self.controllers: dict[str, Controller] = {}
         self.ignored: set[str] = set()
+        self.selection: set[str] = set()
         self.clients: set[Client] = set()
         self.profile = Profile()
         self.curves: dict[str, ResponseCurve] = {}
         self.config_mtime: float | None = None
+        self.devices_mtime: float | None = None
         self.telemetry_source: Controller | None = None
         self.telemetry_dirty = False
         self.stopping = asyncio.Event()
@@ -627,6 +631,45 @@ class Daemon:
         log.info("loaded profile from %s", path)
         self.broadcast_state()
 
+    # ---------------------------------------------------------------- selection
+    def reload_devices(self, force: bool = False) -> None:
+        """Adopt the saved default selection if devices.json changed (or if forced)."""
+        path = devices_path()
+        try:
+            mtime = path.stat().st_mtime
+        except FileNotFoundError:
+            mtime = None
+        if not force and mtime == self.devices_mtime:
+            return
+        self.devices_mtime = mtime
+        ids = {d["id"] for d in load_default_devices(path)}
+        log.info("default controllers from %s: %s", path, ", ".join(sorted(ids)) or "none")
+        self.set_selection(ids)
+
+    def set_selection(self, ids: set[str]) -> None:
+        """Take over exactly the controllers in ``ids`` (plus ``--device`` paths).
+
+        Controllers that are no longer selected are released at once, which
+        removes their virtual pads; newly selected ones are grabbed by an
+        immediate rescan.
+        """
+        if ids == self.selection:
+            return
+        self.selection = set(ids)
+        self.ignored.clear()  # earlier decisions depended on the old selection
+        for c in list(self.controllers.values()):
+            if not self.wants(devices.read_info(c.path), c.path):
+                log.info("%s is no longer selected", c.name)
+                self.remove_controller(c)
+        self.scan()
+        self.broadcast_state()
+
+    def wants(self, info: devices.InputInfo | None, path: str) -> bool:
+        """Whether the device at ``path`` should be taken over."""
+        if path in self.forced_paths:
+            return True
+        return self.autodetect and info is not None and info.is_gamepad and info.id in self.selection
+
     # ---------------------------------------------------------------- devices
     def remove_controller(self, c: Controller) -> None:
         """Release a controller (unplugged or failed) and tell the editors."""
@@ -637,12 +680,12 @@ class Daemon:
         self.broadcast_state()
 
     def scan(self) -> None:
-        """Hotplug: take over new matching pads, drop vanished ones.
+        """Hotplug: take over new selected pads, drop vanished ones.
 
         Polling once a second is simple and dependency-free (pyudev is not
         available everywhere), and ``evdev.list_devices()`` only lists nodes
-        this user can read, so the cost is a directory listing plus opening
-        each *new* node once.
+        this user can read.  Each *new* node is examined once through sysfs;
+        only the nodes that are taken over are opened.
         """
         present = set(evdev.list_devices())
         self.ignored &= present
@@ -653,16 +696,17 @@ class Daemon:
         for path in sorted(present - set(self.controllers) - self.ignored):
             # Must happen before InputDevice(path): opening our own virtual
             # pad can block (see sysfs_phys).
-            if sysfs_phys(path).startswith(VIRTUAL_PHYS_PREFIX):
-                self.ignored.add(path)  # one of our own virtual pads
+            info = devices.read_info(path)
+            if (info is not None and info.is_virtual) or not self.wants(info, path):
+                self.ignored.add(path)
                 continue
             try:
                 dev = InputDevice(path)
-            except OSError:
-                self.ignored.add(path)  # usually no permission: not a gamepad
+            except OSError as exc:
+                log.error("cannot open %s: %s", path, exc)
+                self.ignored.add(path)
                 continue
-            forced = path in self.forced_paths and not is_virtual(dev)
-            if not forced and not (self.autodetect and is_candidate(dev)):
+            if is_virtual(dev):  # sysfs could not be read; checked after all
                 dev.close()
                 self.ignored.add(path)
                 continue
@@ -680,8 +724,9 @@ class Daemon:
             self.broadcast_state()
 
     async def scan_loop(self) -> None:
-        """Background task: hotplug scan and config reload until shutdown."""
+        """Background task: selection reload, hotplug scan and config reload until shutdown."""
         while not self.stopping.is_set():
+            self.reload_devices()
             self.scan()
             self.reload_config()
             try:
@@ -695,7 +740,8 @@ class Daemon:
         return {
             "type": "state",
             "profile": self.profile.to_dict(),
-            "controllers": [{"name": c.name, "path": c.path} for c in self.controllers.values()],
+            "controllers": [{"name": c.name, "path": c.path, "id": c.id} for c in self.controllers.values()],
+            "selection": sorted(self.selection),
         }
 
     def broadcast_state(self) -> None:
@@ -745,7 +791,11 @@ class Daemon:
 
     def handle_message(self, client: Client, msg: dict) -> None:
         """Dispatch one message from an editor (protocol in ipc.py)."""
-        if msg.get("type") == "set_profile" and isinstance(msg.get("profile"), dict):
+        if msg.get("type") == "select_devices" and isinstance(msg.get("devices"), list):
+            ids = {d for d in msg["devices"] if isinstance(d, str)}
+            log.info("editor selected controllers: %s", ", ".join(sorted(ids)) or "none")
+            self.set_selection(ids)
+        elif msg.get("type") == "set_profile" and isinstance(msg.get("profile"), dict):
             client.unsaved = not msg.get("saved", False)
             if not client.unsaved:
                 # The editor just wrote the file; record its mtime so the
@@ -782,6 +832,7 @@ class Daemon:
             raise SystemExit(1)
         sock.unlink(missing_ok=True)  # stale socket from a crashed daemon
         self.reload_config(force=True)
+        self.reload_devices(force=True)
         server = await asyncio.start_unix_server(self.handle_client, path=str(sock))
         os.chmod(sock, 0o600)
         log.info("listening on %s", sock)

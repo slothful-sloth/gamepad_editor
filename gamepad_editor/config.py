@@ -24,6 +24,18 @@ Who reads and writes the file
   changes (polled every second, so hand edits apply too), and when an editor
   disconnects with unsaved live changes.
 
+Controller selection
+--------------------
+``devices.json`` in the same directory lists the controllers the daemon
+takes over by default (see devices.py for the ID format)::
+
+    {"default": [{"id": "045e:0b13/ac:8e:bd:00:00:01", "name": "Xbox Wireless Controller"}]}
+
+The editor writes it when "Set as default" is ticked in the controller
+chooser; the daemon reads it at startup and whenever it changes.  The name
+is only for display, so the chooser can show a default that is unplugged.
+Without the file no controller is taken over until one is chosen.
+
 Robustness rules
 ----------------
 Loading never raises: a missing or unreadable file yields the defaults, and
@@ -63,6 +75,11 @@ def config_path() -> Path:
     """
     base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
     return Path(base) / "gamepad-editor" / "config.json"
+
+
+def devices_path() -> Path:
+    """Location of the default controller selection (next to config.json)."""
+    return config_path().with_name("devices.json")
 
 
 def socket_path() -> Path:
@@ -172,22 +189,66 @@ def load_profile(path: Path | None = None) -> Profile:
         return Profile()
 
 
-def save_profile(profile: Profile, path: Path | None = None) -> None:
-    """Write a profile atomically (temporary file in the same directory + rename).
+def _write_json_atomic(data, path: Path) -> None:
+    """Write JSON atomically (temporary file in the same directory + rename).
 
     ``os.replace`` is atomic on the same filesystem, so a reader such as the
     daemon sees either the old file or the new one, never a partial write.
-    Raises OSError if the directory is not writable; the editor reports that
-    to the user.
+    Raises OSError if the directory is not writable.
     """
-    path = path or config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".config-", suffix=".json")
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.stem}-", suffix=".json")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(profile.to_dict(), f, indent=2)
+            json.dump(data, f, indent=2)
             f.write("\n")
         os.replace(tmp, path)
     except BaseException:
         os.unlink(tmp)
         raise
+
+
+def save_profile(profile: Profile, path: Path | None = None) -> None:
+    """Write a profile atomically.  Raises OSError if the directory is not
+    writable; the editor reports that to the user.
+    """
+    _write_json_atomic(profile.to_dict(), path or config_path())
+
+
+def load_default_devices(path: Path | None = None) -> list[dict]:
+    """Read the default controller selection; never raises.
+
+    Returns ``[{"id": str, "name": str}, ...]`` without duplicates.  A
+    missing or malformed file gives an empty list.  Entries may also be bare
+    ID strings, which is convenient when editing the file by hand.
+    """
+    path = path or devices_path()
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as e:
+        print(f"gamepad-editor: cannot read {path}: {e}; no default controllers")
+        return []
+    entries = data.get("default") if isinstance(data, dict) else None
+    out: list[dict] = []
+    seen: set[str] = set()
+    for entry in entries if isinstance(entries, list) else []:
+        if isinstance(entry, str):
+            entry = {"id": entry}
+        if not isinstance(entry, dict) or not isinstance(entry.get("id"), str) or not entry["id"].strip():
+            continue
+        dev_id = entry["id"].strip()
+        if dev_id in seen:
+            continue
+        seen.add(dev_id)
+        name = entry.get("name")
+        out.append({"id": dev_id, "name": name if isinstance(name, str) and name else dev_id})
+    return out
+
+
+def save_default_devices(entries: list[dict], path: Path | None = None) -> None:
+    """Write the default controller selection atomically (raises OSError)."""
+    clean = [{"id": e["id"], "name": e.get("name") or e["id"]} for e in entries]
+    _write_json_atomic({"default": clean}, path or devices_path())
